@@ -1,3 +1,5 @@
+import types
+
 import pytest
 from fastapi.testclient import TestClient
 
@@ -387,3 +389,23 @@ def test_unknown_subpath_gets_a_restart_hint_and_stale_code_is_detected(client, 
     assert client.get("/api/status").json() == {"code_stale": False}
     monkeypatch.setattr(main, "_STARTED_FINGERPRINT", "코드가 바뀌기 전 해시")  # 서버 시작 후 코드가 업데이트된 상황
     assert client.get("/api/status").json() == {"code_stale": True}
+
+
+def test_shutdown_endpoint_is_loopback_and_header_gated(client, monkeypatch):
+    import threading
+
+    from app import main
+
+    timers = []
+    monkeypatch.setattr(threading, "Timer", lambda delay, fn, args=(): timers.append((delay, fn, args)) or types.SimpleNamespace(start=lambda: None))
+    # 헤더가 없으면 거부 (다른 웹사이트가 브라우저로 호출하지 못하게)
+    monkeypatch.setattr(main, "_is_loopback", lambda host: True)
+    assert client.post("/api/shutdown").status_code == 403 and timers == []
+    # loopback 이 아닌 클라이언트(예: 같은 네트워크의 다른 PC)는 헤더가 있어도 거부
+    monkeypatch.setattr(main, "_is_loopback", lambda host: False)
+    assert client.post("/api/shutdown", headers={"X-Paperlab-Shutdown": "1"}).status_code == 403 and timers == []
+    # 같은 PC + 헤더 → 응답 후 종료 예약
+    monkeypatch.setattr(main, "_is_loopback", lambda host: True)
+    r = client.post("/api/shutdown", headers={"X-Paperlab-Shutdown": "1"})
+    assert r.status_code == 200 and len(timers) == 1 and timers[0][0] > 0
+    assert main._is_loopback.__name__ == "<lambda>"  # (monkeypatch 확인)

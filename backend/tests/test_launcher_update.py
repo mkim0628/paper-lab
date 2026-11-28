@@ -186,3 +186,124 @@ def test_confirm_dialog_without_gui_or_terminal_returns_none(monkeypatch):
     assert launcher.confirm_dialog("t", "m") is False
     monkeypatch.setattr("builtins.input", lambda prompt="": "")
     assert launcher.confirm_dialog("t", "m") is True  # 엔터 = 예
+
+
+# ---------------- 실행 중인 (구버전) 서버 처리 ----------------
+import json as _json
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+
+def serve(handler_cls):
+    srv = HTTPServer(("127.0.0.1", 0), handler_cls)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv
+
+
+def make_handler(status_body, status_ctype="application/json", status_code=200, shutdown_code=None, on_shutdown=None):
+    class H(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(status_code)
+            self.send_header("Content-Type", status_ctype)
+            self.end_headers()
+            self.wfile.write(status_body.encode())
+
+        def do_POST(self):
+            if shutdown_code is None or self.headers.get("X-Paperlab-Shutdown") != "1":
+                self.send_response(405)
+                self.end_headers()
+                return
+            self.send_response(shutdown_code)
+            self.end_headers()
+            self.wfile.write(b'{"ok": true}')
+            if on_shutdown:
+                on_shutdown(self.server)
+
+        def log_message(self, *a):
+            pass
+
+    return H
+
+
+def test_running_server_state_detection():
+    spa = '<!doctype html><html><body><div id="root"></div></body></html>'
+    cases = [
+        (make_handler(_json.dumps({"code_stale": False})), "current"),
+        (make_handler(_json.dumps({"code_stale": True})), "stale"),  # 서버 시작 후 코드가 업데이트됨
+        (make_handler(spa, "text/html"), "stale"),  # 상태 API 를 모르는 옛 서버 (SPA index.html 응답)
+        (make_handler("nope", "text/plain", status_code=404), "stale"),
+        (make_handler("<html>다른 서비스</html>", "text/html"), "unknown"),  # Paper Lab 이 아님
+        (make_handler("not json", "application/json"), "unknown"),
+    ]
+    for h, want in cases:
+        srv = serve(h)
+        try:
+            assert launcher.running_server_state(srv.server_port) == want, (want, h)
+        finally:
+            srv.shutdown()
+    assert launcher.running_server_state(1) == "unknown"  # 연결 불가
+
+
+def test_stop_running_server_requires_support_and_waits_for_port_release():
+    # 종료 API 가 없는 옛 서버: 자동 종료 불가 (사용자가 직접 닫아야 함)
+    old = serve(make_handler("{}", shutdown_code=None))
+    try:
+        assert launcher.stop_running_server(old.server_port, wait=1) is False
+    finally:
+        old.shutdown()
+    # 종료 API 가 있는 서버: 요청 후 포트가 비워지면 True
+    new = serve(make_handler("{}", shutdown_code=200, on_shutdown=lambda s: threading.Thread(target=lambda: (s.shutdown(), s.server_close()), daemon=True).start()))
+    assert launcher.stop_running_server(new.server_port, wait=5) is True
+    assert launcher.port_in_use(new.server_port) is False
+    # 요청은 받았지만 포트가 비워지지 않으면 False
+    stuck = serve(make_handler("{}", shutdown_code=200))
+    try:
+        assert launcher.stop_running_server(stuck.server_port, wait=1) is False
+    finally:
+        stuck.shutdown()
+
+
+def test_main_restarts_stale_running_server_and_reports_when_it_cannot(monkeypatch):
+    seq = {"in_use": [True, False]}  # 처음엔 사용 중 → 종료 후 비워짐
+    monkeypatch.setattr(launcher, "maybe_update", lambda mode: "none")
+    monkeypatch.setattr(launcher, "ensure_venv", lambda: None)
+    monkeypatch.setattr(launcher, "ensure_deps", lambda force=False: None)
+    monkeypatch.setattr(launcher, "ensure_frontend", lambda: None)
+    monkeypatch.setattr(launcher.subprocess, "run", lambda *a, **k: types.SimpleNamespace(returncode=0, stderr=""))
+    monkeypatch.setattr(launcher, "port_in_use", lambda port: seq["in_use"].pop(0) if seq["in_use"] else False)
+    monkeypatch.setattr(launcher, "running_server_state", lambda port: "stale")
+    asked, stopped = [], []
+    monkeypatch.setattr(launcher, "confirm_dialog", lambda t, m: asked.append(m) or True)
+    monkeypatch.setattr(launcher, "stop_running_server", lambda port, wait=10: stopped.append(port) or True)
+
+    class Started(Exception):
+        pass
+
+    def fake_popen(*a, **k):
+        raise Started
+
+    monkeypatch.setattr(launcher.subprocess, "Popen", fake_popen)
+    with pytest.raises(Started):  # 종료 성공 → 새 서버를 시작하려고 Popen 까지 진행
+        launcher.main(["--no-browser", "--no-update-check"])
+    assert len(asked) == 1 and "이전 버전" in asked[0] and len(stopped) == 1
+
+    # 자동 종료가 불가능하면 안내와 함께 종료 (옛 서버로 조용히 접속시키지 않는다)
+    seq["in_use"] = [True, True]
+    monkeypatch.setattr(launcher, "stop_running_server", lambda port, wait=10: False)
+    with pytest.raises(SystemExit):
+        launcher.main(["--no-browser", "--no-update-check"])
+
+    # 사용자가 [아니요] → 이전 버전 그대로 브라우저만 열고 종료 (서버를 건드리지 않음)
+    seq["in_use"] = [True, True]
+    stopped.clear()
+    monkeypatch.setattr(launcher, "confirm_dialog", lambda t, m: False)
+    opened = []
+    monkeypatch.setattr(launcher.webbrowser, "open", lambda u: opened.append(u))
+    assert launcher.main(["--no-update-check"]) == 0 and opened and stopped == []
+
+    # 최신 서버면 묻지 않고 브라우저만 연다
+    seq["in_use"] = [True, True]
+    monkeypatch.setattr(launcher, "running_server_state", lambda port: "current")
+    monkeypatch.setattr(launcher, "confirm_dialog", lambda t, m: pytest.fail("묻지 않아야 함"))
+    opened.clear()
+    assert launcher.main(["--no-update-check"]) == 0 and opened

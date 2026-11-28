@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import { api } from "./api.js";
 import { renderMd } from "./markdown.js";
+import { translateMarkdown } from "./translateMd.js";
 
 const LANGS = { en: "English (원문)", ko: "한국어", ja: "日本語", zh: "简体中文", "zh-TW": "繁體中文", es: "Español", fr: "Français", de: "Deutsch" };
 const TR_CODE = { "zh-TW": "zh-Hant" };   // 브라우저 Translator API 의 언어 코드
@@ -14,12 +15,10 @@ export default function AlphaxivPanel({ id, auto, onAutoUsed, onCite, onAdopt })
   const [err, setErr] = useState("");
   const [lang, setLang] = useState(() => { try { return localStorage.getItem("paperlab.lang") || "en"; } catch { return "en"; } });
   const [localAvail, setLocalAvail] = useState(null);   // 'available' | 'downloadable' | 'downloading' | 'unavailable' | null(미지원)
-  const [localDone, setLocalDone] = useState(null);     // 온디바이스 번역이 적용된 언어
   const [prog, setProg] = useState("");
   const [llmReady, setLlmReady] = useState(false);
-  const [renderKey, setRenderKey] = useState(0);
+  const [showMethods, setShowMethods] = useState(false);   // 이미 번역본이 있어도 다른 방법으로 다시 번역하고 싶을 때
   const started = useRef(false);
-  const docRef = useRef(null);
 
   const load = () => api.alphaxiv(id).then(setD).catch((e) => setErr(e.message));
   const fetchNow = async () => {
@@ -35,7 +34,7 @@ export default function AlphaxivPanel({ id, auto, onAutoUsed, onCite, onAdopt })
   // 언어를 바꾸면 온디바이스 번역 상태를 초기화하고, 해당 언어의 브라우저 번역기 사용 가능 여부를 확인한다
   useEffect(() => {
     try { localStorage.setItem("paperlab.lang", lang); } catch {}
-    setLocalDone(null); setRenderKey((k) => k + 1); setErr("");
+    setShowMethods(false); setErr("");
     setLocalAvail(null);
     if (lang === "en" || !hasLocal()) return;
     let alive = true;
@@ -44,6 +43,7 @@ export default function AlphaxivPanel({ id, auto, onAutoUsed, onCite, onAdopt })
     return () => { alive = false; };
   }, [lang]);
 
+  // 브라우저 내장 번역: 화면의 글자만 바꾸면 리뷰로 가져갈 수 없으므로, 마크다운 단위로 번역해 서버에 저장한다.
   const runLocal = async () => {
     setErr(""); setBusy(true); setProg("준비 중…");
     try {
@@ -51,23 +51,15 @@ export default function AlphaxivPanel({ id, auto, onAutoUsed, onCite, onAdopt })
         sourceLanguage: "en", targetLanguage: TR_CODE[lang] || lang,
         monitor(m) { m.addEventListener("downloadprogress", (e) => setProg(`번역 모델을 내려받는 중 ${Math.round(e.loaded * 100)}%`)); },
       });
-      const walker = document.createTreeWalker(docRef.current, NodeFilter.SHOW_TEXT);
-      const nodes = [];
-      while (walker.nextNode()) {
-        const n = walker.currentNode;
-        if (n.nodeValue.trim() && !n.parentElement.closest("a.cite, code, figure, .katex")) nodes.push(n);   // 인용 뱃지/코드/그림은 번역하지 않는다
-      }
-      for (let i = 0; i < nodes.length; i++) {
-        nodes[i].nodeValue = await tr.translate(nodes[i].nodeValue);
-        if (i % 4 === 0) setProg(`번역 중 ${i + 1}/${nodes.length}`);
-      }
-      setLocalDone(lang);
+      const md = await translateMarkdown(d.markdown, (t) => tr.translate(t), (i, n) => { if (i % 3 === 0 || i === n) setProg(`번역 중 ${i}/${n}`); });
+      setD(await api.alphaxivSaveTranslation(id, lang, md));
+      setShowMethods(false);
     } catch (e) { setErr(`브라우저 번역에 실패했습니다: ${e.message || e}`); }
     setProg(""); setBusy(false);
   };
   const runLlm = async () => {
     setBusy(true); setErr("");
-    try { setD(await api.alphaxivTranslate(id, lang)); } catch (e) { setErr(e.message); }
+    try { setD(await api.alphaxivTranslate(id, lang)); setShowMethods(false); } catch (e) { setErr(e.message); }
     setBusy(false);
   };
 
@@ -90,9 +82,10 @@ export default function AlphaxivPanel({ id, auto, onAutoUsed, onCite, onAdopt })
     );
   }
 
-  const llmT = lang !== "en" ? d.translations?.[lang] : null;     // 저장된 LLM 번역
-  const shown = llmT ? llmT.markdown : d.markdown;
-  const needsMethod = d.available && lang !== "en" && !llmT && localDone !== lang;
+  const trans = lang !== "en" ? d.translations?.[lang] : null;     // 저장된 번역 (브라우저 내장 번역기 또는 LLM)
+  const shown = trans ? trans.markdown : d.markdown;
+  const engineLabel = trans ? (trans.engine === "browser" ? "브라우저 번역기" : `LLM ${trans.model}`) : "";
+  const needsMethod = d.available && lang !== "en" && (!trans || showMethods);
   const localOk = localAvail && localAvail !== "unavailable";
 
   return (
@@ -101,14 +94,14 @@ export default function AlphaxivPanel({ id, auto, onAutoUsed, onCite, onAdopt })
         <div className="muted">출처: <a href={d.source_url} target="_blank" rel="noreferrer">alphaXiv</a> · {date} 에 가져옴</div>
         <div className="row">
           <button disabled={busy} onClick={fetchNow}>{busy && !prog ? "처리 중…" : "🔄 다시 가져오기"}</button>
-          {d.available && <button className="primary" onClick={() => onAdopt(d, shown, llmT ? `${LANGS[lang]}로 번역됨 (LLM)` : localDone === lang ? "" : "")}
+          {d.available && <button className="primary" onClick={() => onAdopt(d, shown, trans ? `${LANGS[lang]}로 번역한 것(${engineLabel})을` : "")}
             title="리뷰 문서의 시작점으로 복사합니다 (출처와 미검증 표시가 함께 들어갑니다)">리뷰의 시작점으로 사용</button>}
         </div>
         {d.available && (
           <div className="row ax-lang">
             <label>🌐 언어 <select value={lang} onChange={(e) => setLang(e.target.value)}>{Object.entries(LANGS).map(([k, v]) => <option key={k} value={k}>{v}</option>)}</select></label>
-            {llmT && <span className="badge">LLM 번역 · {llmT.model}</span>}
-            {localDone === lang && <span className="badge">브라우저 번역 (이 화면에서만 유효)</span>}
+            {trans && <span className="badge">{LANGS[lang]} 번역 · {engineLabel}</span>}
+            {trans && !showMethods && <button className="ghost" onClick={() => setShowMethods(true)} title="다른 방법으로 다시 번역합니다">🔁 다시 번역</button>}
           </div>
         )}
         {err && <p className="error">{err}</p>}
@@ -133,8 +126,8 @@ export default function AlphaxivPanel({ id, auto, onAutoUsed, onCite, onAdopt })
       {d.available ? (
         <>
           <div className="banner block">⚠️ alphaXiv의 <b>외부 AI가 생성한 개요</b>입니다. 이 앱이 검증한 내용이 아니며 오류가 있을 수 있습니다. <b>[p.N]</b>을 누르면 원문 해당 페이지로 이동합니다.
-            {llmT?.warnings?.length > 0 && <div className="error small">번역 경고: {llmT.warnings.join(" / ")}</div>}</div>
-          <div key={`${renderKey}-${llmT ? "llm" : "en"}`} ref={docRef} className="md ax-doc" lang={llmT ? lang : "en"}
+            {trans?.warnings?.length > 0 && <div className="error small">번역 경고: {trans.warnings.join(" / ")}</div>}</div>
+          <div key={`${lang}-${trans ? trans.translated_at : "en"}`} className="md ax-doc" lang={trans ? lang : "en"}
             onClick={(e) => { const p = e.target.dataset?.page; if (p) { e.preventDefault(); onCite(+p); } }}
             dangerouslySetInnerHTML={{ __html: renderMd(shown, { id, figs: [] }) }} />
         </>

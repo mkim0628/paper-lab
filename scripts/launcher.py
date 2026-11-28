@@ -9,12 +9,14 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import shutil
 import socket
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.request
 import webbrowser
 from pathlib import Path
@@ -114,6 +116,40 @@ def port_in_use(port: int) -> bool:
     with socket.socket() as s:
         s.settimeout(0.5)
         return s.connect_ex(("127.0.0.1", port)) == 0
+
+
+def running_server_state(port: int) -> str:
+    """이미 포트를 쓰고 있는 서버가 이 폴더의 최신 코드인지 확인한다.
+    'current' | 'stale'(업데이트 전 코드로 실행 중, 또는 상태 API 를 모르는 더 옛 버전) | 'unknown'(Paper Lab 이 아니거나 응답 없음)"""
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/status", timeout=3) as r:
+            body = r.read().decode("utf-8", "replace")
+            ctype = r.headers.get("content-type", "")
+    except urllib.error.HTTPError as e:
+        return "stale" if e.code == 404 else "unknown"
+    except Exception:  # noqa: BLE001
+        return "unknown"
+    if "json" not in ctype:  # 옛 서버: 모르는 /api/status 에 화면(SPA) index.html 을 돌려준다
+        return "stale" if "<div id=\"root\">" in body else "unknown"
+    try:
+        return "stale" if json.loads(body).get("code_stale") else "current"
+    except ValueError:
+        return "unknown"
+
+
+def stop_running_server(port: int, wait: float = 10) -> bool:
+    """실행 중인 (구버전) 서버에 종료를 요청하고 포트가 비워질 때까지 기다린다. 종료 API 가 없는 더 옛 서버는 False."""
+    req = urllib.request.Request(f"http://127.0.0.1:{port}/api/shutdown", method="POST", headers={"X-Paperlab-Shutdown": "1"}, data=b"")
+    try:
+        urllib.request.urlopen(req, timeout=3).read()
+    except Exception:  # noqa: BLE001
+        return False
+    end = time.time() + wait
+    while time.time() < end:
+        if not port_in_use(port):
+            return True
+        time.sleep(0.3)
+    return False
 
 
 def wait_ready(port: int, timeout: float = 40) -> bool:
@@ -274,10 +310,20 @@ def main(argv: list[str] | None = None) -> int:
 
     url = f"http://localhost:{port}"
     if port_in_use(port):
-        say(f"포트 {port} 가 이미 사용 중입니다. 이미 실행 중이면 브라우저만 엽니다: {url}")
-        if not a.no_browser:
-            webbrowser.open(url)
-        return 0
+        state = running_server_state(port)
+        if state == "stale":
+            # 업데이트 후에도 옛 서버가 남아 있으면 새 기능이 오류를 낸다 → 종료하고 새 버전으로 다시 시작
+            say("⚠️ 이미 실행 중인 서버가 이전 버전입니다.")
+            ok = mode == "auto" or confirm_dialog(TITLE, "실행 중인 Paper Lab 서버가 이전 버전입니다.\n\n종료하고 새 버전으로 다시 시작할까요?\n  [예] 다시 시작   [아니요] 이전 버전 그대로 열기") is True
+            if ok and stop_running_server(port):
+                say("이전 서버를 종료했습니다. 새 버전으로 시작합니다.")
+            elif ok:
+                die("이전 서버를 자동으로 종료하지 못했습니다. 이전에 켜 둔 실행 창(start.bat)을 닫은 뒤 다시 실행해 주세요.")
+        if port_in_use(port):
+            say(f"포트 {port} 가 이미 사용 중입니다. 이미 실행 중인 서버로 브라우저만 엽니다: {url}")
+            if not a.no_browser:
+                webbrowser.open(url)
+            return 0
 
     keys = [k for k in ("PAPERLAB_S2_API_KEY", "PAPERLAB_OPENALEX_API_KEY", "PAPERLAB_GITHUB_TOKEN") if env.get(k)]
     say(f"데이터 폴더: {env.get('PAPERLAB_DATA', ROOT / 'data')}")

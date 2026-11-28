@@ -8,7 +8,7 @@ import shutil
 from pathlib import Path
 from contextlib import asynccontextmanager
 
-from fastapi import BackgroundTasks, FastAPI, HTTPException, Query
+from fastapi import BackgroundTasks, FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, HTMLResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -44,6 +44,23 @@ def _code_fingerprint() -> str:
 
 
 _STARTED_FINGERPRINT = _code_fingerprint()
+
+
+def _is_loopback(host: str | None) -> bool:
+    return host in ("127.0.0.1", "::1", "localhost")
+
+
+@app.post("/api/shutdown")
+def shutdown(request: Request):
+    """런처가 '업데이트 후에도 남아 있는 옛 서버'를 종료하고 새 버전으로 다시 시작하기 위한 API.
+    같은 PC(loopback)에서, 사용자 지정 헤더가 있을 때만 허용한다 (다른 웹사이트가 브라우저로 호출할 수 없음: 커스텀 헤더는 CORS 사전 검사를 요구하는데 이 서버는 CORS 를 허용하지 않는다)."""
+    if not _is_loopback(request.client.host if request.client else None) or request.headers.get("x-paperlab-shutdown") != "1":
+        raise HTTPException(403, "forbidden")
+    import os
+    import threading
+
+    threading.Timer(0.5, os._exit, [0]).start()  # 응답을 보낸 뒤 종료
+    return {"ok": True}
 
 
 @app.get("/api/status")
@@ -496,6 +513,25 @@ def view_alphaxiv(arxiv_id: str, lang: str = "en"):
 
 class TranslateBody(BaseModel):
     lang: str
+
+
+class SaveTranslation(BaseModel):
+    lang: str
+    markdown: str = Field(min_length=20, max_length=300_000)
+
+
+@app.post("/api/papers/{arxiv_id:path}/alphaxiv/translation")
+def save_alphaxiv_translation(arxiv_id: str, body: SaveTranslation):
+    """브라우저 내장 번역기가 화면에서 만든 번역본(마크다운)을 저장한다 — 리뷰로 가져가고 새로고침 후에도 유지하기 위함."""
+    aid = _require(arxiv_id)
+    if body.lang not in alphaxiv.LANGS:
+        raise HTTPException(400, f"지원 언어: {', '.join(alphaxiv.LANGS)}")
+    d = alphaxiv.load(aid)
+    if not d or not d.get("available"):
+        raise HTTPException(409, "먼저 alphaXiv 개요를 가져오세요")
+    d.setdefault("translations", {})[body.lang] = alphaxiv.stored_translation(d["markdown"], body.markdown.strip(), "browser", "브라우저 내장 번역기")
+    alphaxiv.save(aid, d)
+    return {**d, "fetched": True}
 
 
 @app.post("/api/papers/{arxiv_id:path}/alphaxiv/translate")

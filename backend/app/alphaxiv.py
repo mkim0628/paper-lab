@@ -340,9 +340,21 @@ def translate(md: str, lang: str) -> dict:
     prof = llm.active_profile()
     out = llm.complete(_SYSTEM_TR.format(lang=_LANG_EN[lang]), f"<doc>\n{md}\n</doc>", max_tokens=7000, profile=prof)
     out = re.sub(r"^```(?:markdown)?\n|\n```$", "", out.strip())
-    warnings = []
-    if _citations(out) != _citations(md):
-        warnings.append("번역문의 근거 인용 [p.N]이 원문과 다릅니다")
-    if set(re.findall(r"\]\((https://paper-assets[^\s)]+)\)", out)) != set(re.findall(r"\]\((https://paper-assets[^\s)]+)\)", md)):
-        warnings.append("번역문의 그림 링크가 원문과 다릅니다")
-    return {"markdown": out, "model": prof["model"], "profile": prof["name"], "translated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "warnings": warnings}
+    return {"markdown": out, "model": prof["model"], "profile": prof["name"], "engine": "llm", "translated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "warnings": integrity_warnings(md, out)}
+
+
+def integrity_warnings(original: str, translated: str) -> list[str]:
+    """번역 후에도 근거 인용 [p.N]과 그림 링크가 원문과 같은지 검사한다."""
+    w = []
+    if _citations(translated) != _citations(original):
+        w.append("번역문의 근거 인용 [p.N]이 원문과 다릅니다")
+    img = r"\]\((https://paper-assets[^\s)]+)\)"
+    if set(re.findall(img, translated)) != set(re.findall(img, original)):
+        w.append("번역문의 그림 링크가 원문과 다릅니다")
+    return w
+
+
+def stored_translation(original: str, translated: str, engine: str, label: str) -> dict:
+    """화면(브라우저 내장 번역기 등)에서 만든 번역본을 저장 형식으로 만든다."""
+    return {"markdown": translated, "model": label, "profile": None, "engine": engine,
+            "translated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "warnings": integrity_warnings(original, translated)}

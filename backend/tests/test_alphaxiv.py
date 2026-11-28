@@ -226,3 +226,23 @@ def test_llm_translation_flow_cache_validation_and_errors(client, tmp_path, monk
     # 개요가 없으면 409
     storage.create({**META, "arxiv_id": "1810.04805"})
     assert client.post("/api/papers/1810.04805/alphaxiv/translate", json={"lang": "ko"}).status_code == 409
+
+
+def test_browser_translation_is_saved_checked_and_usable_everywhere(client):
+    d = seed_overview()
+    tr = d["markdown"].replace("Self attention lets", "셀프 어텐션은")
+    r = client.post("/api/papers/1706.03762/alphaxiv/translation", json={"lang": "ko", "markdown": tr})
+    assert r.status_code == 200
+    t = r.json()["translations"]["ko"]
+    assert t["engine"] == "browser" and t["model"] == "브라우저 내장 번역기" and t["warnings"] == [] and t["markdown"].startswith("셀프 어텐션은")
+    # 저장된 번역은 새로고침(재조회) 후에도 유지되고, 브라우저 번역 페이지도 해당 언어로 제공
+    assert client.get("/api/papers/1706.03762/alphaxiv").json()["translations"]["ko"]["markdown"] == t["markdown"]
+    assert '<html lang="ko">' in client.get("/api/papers/1706.03762/alphaxiv/view?lang=ko").text
+    # 인용이 사라진 번역은 경고
+    bad = client.post("/api/papers/1706.03762/alphaxiv/translation", json={"lang": "ja", "markdown": d["markdown"].replace("[p.2]", "")}).json()
+    assert any("인용" in w for w in bad["translations"]["ja"]["warnings"])
+    # 검증
+    assert client.post("/api/papers/1706.03762/alphaxiv/translation", json={"lang": "xx", "markdown": tr}).status_code == 400
+    assert client.post("/api/papers/1706.03762/alphaxiv/translation", json={"lang": "ko", "markdown": "짧음"}).status_code == 422
+    storage.create({**META, "arxiv_id": "1810.04805"})
+    assert client.post("/api/papers/1810.04805/alphaxiv/translation", json={"lang": "ko", "markdown": tr}).status_code == 409
