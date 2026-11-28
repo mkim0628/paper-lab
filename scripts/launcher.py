@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -137,19 +138,136 @@ def running_server_state(port: int) -> str:
         return "unknown"
 
 
-def stop_running_server(port: int, wait: float = 10) -> bool:
-    """실행 중인 (구버전) 서버에 종료를 요청하고 포트가 비워질 때까지 기다린다. 종료 API 가 없는 더 옛 서버는 False."""
+def request_shutdown(port: int, wait: float = 10) -> bool:
+    """실행 중인 서버에 종료 API 로 정중하게 요청하고 포트가 비워질 때까지 기다린다. 종료 API 가 없는 옛 서버는 False."""
     req = urllib.request.Request(f"http://127.0.0.1:{port}/api/shutdown", method="POST", headers={"X-Paperlab-Shutdown": "1"}, data=b"")
     try:
         urllib.request.urlopen(req, timeout=3).read()
     except Exception:  # noqa: BLE001
         return False
+    return wait_port_free(port, wait)
+
+
+def wait_port_free(port: int, wait: float = 10) -> bool:
     end = time.time() + wait
     while time.time() < end:
         if not port_in_use(port):
             return True
         time.sleep(0.3)
-    return False
+    return not port_in_use(port)
+
+
+# ---- 포트를 잡고 있는 프로세스(와 그 서버를 띄운 런처/실행 창)를 찾아 종료 -----------------
+def _run(cmd: list[str], timeout: float = 8) -> str:
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+
+def listening_pid(port: int, run=_run) -> int | None:
+    """이 포트에서 LISTEN 중인 프로세스의 PID."""
+    if os.name == "nt":
+        for line in run(["netstat", "-ano", "-p", "TCP"]).splitlines():
+            parts = line.split()
+            # 'TCP 127.0.0.1:8000 0.0.0.0:0 LISTENING 1234' — 상태 문자열은 Windows 언어에 따라 다르므로 원격 주소가 :0 인 줄을 LISTEN 으로 본다
+            if len(parts) >= 5 and parts[0].upper() == "TCP" and parts[1].rsplit(":", 1)[-1] == str(port) and parts[2].rsplit(":", 1)[-1] == "0":
+                try:
+                    return int(parts[-1])
+                except ValueError:
+                    pass
+        return None
+    out = run(["lsof", "-nP", f"-iTCP:{port}", "-sTCP:LISTEN", "-t"]).split()
+    if out and out[0].isdigit():
+        return int(out[0])
+    m = re.search(r"pid=(\d+)", run(["ss", "-ltnpH", f"sport = :{port}"]))
+    return int(m.group(1)) if m else None
+
+
+def process_info(pid: int, run=_run) -> tuple[int, str] | None:
+    """(부모 PID, 명령줄). 알 수 없으면 None."""
+    if os.name == "nt":
+        out = run(["powershell", "-NoProfile", "-NonInteractive", "-Command",
+                   f"Get-CimInstance Win32_Process -Filter 'ProcessId={int(pid)}' | Select-Object ParentProcessId,CommandLine | ConvertTo-Json -Compress"], timeout=15)
+        try:
+            d = json.loads(out)
+            return int(d["ParentProcessId"]), str(d.get("CommandLine") or "")
+        except (ValueError, KeyError, TypeError):
+            return None
+    out = run(["ps", "-o", "ppid=,args=", "-p", str(int(pid))]).strip()
+    parts = out.split(None, 1)
+    if len(parts) == 2 and parts[0].isdigit():
+        return int(parts[0]), parts[1]
+    return None
+
+
+_LAUNCHER_MARKS = ("launcher.py", "start.bat", "update.bat", "start.sh")
+
+
+def own_pids(info=process_info) -> set[int]:
+    """이 런처 자신과 모든 상위 프로세스 (절대 종료하면 안 됨: 지금 실행 중인 start.bat 창 포함)."""
+    pids, cur = {os.getpid()}, os.getpid()
+    for _ in range(8):
+        inf = info(cur)
+        if not inf or inf[0] in pids or inf[0] <= 0:
+            break
+        pids.add(inf[0])
+        cur = inf[0]
+    return pids
+
+
+def server_process_chain(pid: int, info=process_info) -> list[int]:
+    """서버(uvicorn) 프로세스와, 그 서버를 띄운 옛 런처 / start.bat 창 프로세스. [서버, 런처, 창 ...] 순서."""
+    chain, cur = [pid], pid
+    for _ in range(3):
+        inf = info(cur)  # (cur 의 부모 PID, cur 의 명령줄)
+        if not inf:
+            break
+        parent = info(inf[0])  # (부모의 부모 PID, 부모의 명령줄)
+        if parent and any(m in parent[1].lower() for m in _LAUNCHER_MARKS):
+            chain.append(inf[0])
+            cur = inf[0]
+        else:
+            break
+    return chain
+
+
+def is_paperlab_server(pid: int, info=process_info) -> bool:
+    inf = info(pid)
+    return bool(inf and "uvicorn" in inf[1].lower() and "app.main" in inf[1].lower())
+
+
+def kill_pids(pids: list[int], run=_run) -> None:
+    """상위(창/런처)부터 종료해야 서버가 고아로 남지 않고 창이 닫힌다. 하위 프로세스도 함께(Windows: /T)."""
+    for pid in reversed(pids):
+        if os.name == "nt":
+            run(["taskkill", "/PID", str(pid), "/T", "/F"])
+        else:
+            try:
+                os.kill(pid, 15)
+            except OSError:
+                pass
+
+
+def stop_running_server(port: int, wait: float = 10, *, request=None, find=None, info=None, kill=None) -> tuple[bool, str]:
+    """포트를 쓰는 기존 Paper Lab 서버를 종료한다. (성공 여부, 설명)
+    1) 종료 API 로 정중하게 요청 → 2) 안 되면 포트를 잡은 프로세스와 그 서버를 띄운 런처/창을 종료.
+    다른 프로그램은 건드리지 않는다: 이 서버가 Paper Lab 임이 확인될 때만 종료하고, 자기 자신과 상위 프로세스는 절대 종료하지 않는다."""
+    request, find, info, kill = request or request_shutdown, find or listening_pid, info or process_info, kill or kill_pids
+    if request(port, wait):
+        return True, "종료 요청으로 정상 종료했습니다"
+    pid = find(port)
+    if pid is None:
+        return wait_port_free(port, 2), "서버 프로세스를 찾지 못했습니다"
+    own = own_pids(info)
+    if pid in own:
+        return False, "이 런처 자신이 포트를 사용 중입니다"
+    ours = running_server_state(port) != "unknown" or is_paperlab_server(pid, info)
+    if not ours:
+        return False, f"포트 {port} 는 Paper Lab 이 아닌 다른 프로그램(PID {pid})이 사용 중입니다. 종료하지 않았습니다"
+    chain = [p for p in server_process_chain(pid, info) if p not in own]
+    kill(chain)
+    return wait_port_free(port, wait), f"서버 프로세스 {chain} 를 종료했습니다"
 
 
 def wait_ready(port: int, timeout: float = 40) -> bool:
@@ -310,20 +428,16 @@ def main(argv: list[str] | None = None) -> int:
 
     url = f"http://localhost:{port}"
     if port_in_use(port):
-        state = running_server_state(port)
-        if state == "stale":
-            # 업데이트 후에도 옛 서버가 남아 있으면 새 기능이 오류를 낸다 → 종료하고 새 버전으로 다시 시작
-            say("⚠️ 이미 실행 중인 서버가 이전 버전입니다.")
-            ok = mode == "auto" or confirm_dialog(TITLE, "실행 중인 Paper Lab 서버가 이전 버전입니다.\n\n종료하고 새 버전으로 다시 시작할까요?\n  [예] 다시 시작   [아니요] 이전 버전 그대로 열기") is True
-            if ok and stop_running_server(port):
-                say("이전 서버를 종료했습니다. 새 버전으로 시작합니다.")
-            elif ok:
-                die("이전 서버를 자동으로 종료하지 못했습니다. 이전에 켜 둔 실행 창(start.bat)을 닫은 뒤 다시 실행해 주세요.")
-        if port_in_use(port):
-            say(f"포트 {port} 가 이미 사용 중입니다. 이미 실행 중인 서버로 브라우저만 엽니다: {url}")
+        if env.get("PAPERLAB_ON_RUNNING", "restart").lower() == "open":
+            say(f"이미 실행 중인 서버가 있어 브라우저만 엽니다: {url}")
             if not a.no_browser:
                 webbrowser.open(url)
             return 0
+        say("이미 실행 중인 서버가 있습니다. 기존 서버 창을 종료하고 다시 시작합니다…")
+        ok, why = stop_running_server(port)
+        if not ok:
+            die(f"기존 서버를 종료하지 못했습니다: {why}\n  이전에 켜 둔 실행 창(start.bat)을 직접 닫은 뒤 다시 실행해 주세요.")
+        say(f"✅ 기존 서버를 종료했습니다 ({why})")
 
     keys = [k for k in ("PAPERLAB_S2_API_KEY", "PAPERLAB_OPENALEX_API_KEY", "PAPERLAB_GITHUB_TOKEN") if env.get(k)]
     say(f"데이터 폴더: {env.get('PAPERLAB_DATA', ROOT / 'data')}")

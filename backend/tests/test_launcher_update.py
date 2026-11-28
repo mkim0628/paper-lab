@@ -244,37 +244,115 @@ def test_running_server_state_detection():
     assert launcher.running_server_state(1) == "unknown"  # 연결 불가
 
 
-def test_stop_running_server_requires_support_and_waits_for_port_release():
-    # 종료 API 가 없는 옛 서버: 자동 종료 불가 (사용자가 직접 닫아야 함)
+def test_request_shutdown_requires_support_and_waits_for_port_release():
+    # 종료 API 가 없는 옛 서버: 정중한 요청은 실패 (그 다음 단계로 직접 종료)
     old = serve(make_handler("{}", shutdown_code=None))
     try:
-        assert launcher.stop_running_server(old.server_port, wait=1) is False
+        assert launcher.request_shutdown(old.server_port, wait=1) is False
     finally:
         old.shutdown()
-    # 종료 API 가 있는 서버: 요청 후 포트가 비워지면 True
     new = serve(make_handler("{}", shutdown_code=200, on_shutdown=lambda s: threading.Thread(target=lambda: (s.shutdown(), s.server_close()), daemon=True).start()))
-    assert launcher.stop_running_server(new.server_port, wait=5) is True
+    assert launcher.request_shutdown(new.server_port, wait=5) is True
     assert launcher.port_in_use(new.server_port) is False
-    # 요청은 받았지만 포트가 비워지지 않으면 False
-    stuck = serve(make_handler("{}", shutdown_code=200))
+    stuck = serve(make_handler("{}", shutdown_code=200))  # 요청은 받았지만 포트가 비워지지 않음
     try:
-        assert launcher.stop_running_server(stuck.server_port, wait=1) is False
+        assert launcher.request_shutdown(stuck.server_port, wait=1) is False
     finally:
         stuck.shutdown()
 
 
-def test_main_restarts_stale_running_server_and_reports_when_it_cannot(monkeypatch):
-    seq = {"in_use": [True, False]}  # 처음엔 사용 중 → 종료 후 비워짐
+NETSTAT = """
+Active Connections
+
+  Proto  Local Address          Foreign Address        State           PID
+  TCP    0.0.0.0:135            0.0.0.0:0              LISTENING       1004
+  TCP    127.0.0.1:8000         0.0.0.0:0              수신 대기       4242
+  TCP    127.0.0.1:8000         127.0.0.1:51514        ESTABLISHED     4242
+  TCP    127.0.0.1:51514        127.0.0.1:8000         ESTABLISHED     7777
+  TCP    [::1]:8001             [::]:0                 LISTENING       5151
+"""
+
+
+def test_listening_pid_parsing_windows_and_posix(monkeypatch):
+    monkeypatch.setattr(launcher.os, "name", "nt")
+    run = lambda cmd, timeout=8: NETSTAT  # noqa: E731
+    assert launcher.listening_pid(8000, run) == 4242  # 한국어 Windows('수신 대기')처럼 상태 문자열이 달라도 인식
+    assert launcher.listening_pid(8001, run) == 5151 and launcher.listening_pid(9999, run) is None
+    assert launcher.listening_pid(51514, run) is None  # 클라이언트 쪽 연결(원격 포트가 :0 이 아님)은 LISTEN 이 아님
+    monkeypatch.setattr(launcher.os, "name", "posix")
+    assert launcher.listening_pid(8000, lambda cmd, timeout=8: "1234\n") == 1234
+    ss = lambda cmd, timeout=8: "" if cmd[0] == "lsof" else 'LISTEN 0 2048 127.0.0.1:8000 0.0.0.0:* users:(("python3",pid=999,fd=6))'  # noqa: E731
+    assert launcher.listening_pid(8000, ss) == 999
+    assert launcher.listening_pid(8000, lambda cmd, timeout=8: "") is None
+
+
+def test_process_info_parsing(monkeypatch):
+    monkeypatch.setattr(launcher.os, "name", "posix")
+    assert launcher.process_info(5, lambda cmd, timeout=8: "  321 python -m uvicorn app.main:app --port 8000\n") == (321, "python -m uvicorn app.main:app --port 8000")
+    assert launcher.process_info(5, lambda cmd, timeout=8: "") is None
+    monkeypatch.setattr(launcher.os, "name", "nt")
+    ps = lambda cmd, timeout=8: '{"ParentProcessId":77,"CommandLine":"python.exe -m uvicorn app.main:app"}'  # noqa: E731
+    assert launcher.process_info(5, ps) == (77, "python.exe -m uvicorn app.main:app")
+    assert launcher.process_info(5, lambda cmd, timeout=8: "garbage") is None
+
+
+# 프로세스 트리: cmd.exe(start.bat) ← python(launcher.py) ← python(uvicorn app.main) : 옛 서버 창
+TREE = {
+    100: (1, "explorer.exe"),
+    200: (100, 'cmd.exe /c ""C:\\PaperLab\\start.bat" "'),      # 옛 start.bat 창
+    300: (200, "python.exe scripts\\launcher.py"),             # 옛 런처
+    400: (300, "python.exe -m uvicorn app.main:app --port 8000"),  # 옛 서버
+    500: (100, 'cmd.exe /c ""C:\\PaperLab\\start.bat" "'),      # 지금 실행한 새 start.bat 창 (자기 자신의 상위)
+    600: (500, "python.exe scripts\\launcher.py"),             # 이 런처
+    900: (1, "notepad.exe"),
+}
+
+
+def test_chain_includes_old_launcher_and_window_but_never_ourselves(monkeypatch):
+    info = lambda pid: TREE.get(pid)  # noqa: E731
+    assert launcher.server_process_chain(400, info) == [400, 300, 200]  # 서버 ← 런처 ← 창
+    monkeypatch.setattr(launcher.os, "getpid", lambda: 600)
+    assert launcher.own_pids(info) == {600, 500, 100, 1} or launcher.own_pids(info) >= {600, 500, 100}
+    killed = []
+    ok, why = launcher.stop_running_server(8000, wait=0, request=lambda p, w: False, find=lambda p: 400, info=info, kill=lambda ch: killed.append(ch))
+    assert killed == [[400, 300, 200]]  # 새 창(500/600)과 공통 부모(100, explorer)는 포함되지 않는다
+    assert "400" in why
+
+
+def test_stop_never_kills_other_programs_or_itself(monkeypatch):
+    info = lambda pid: TREE.get(pid)  # noqa: E731
+    monkeypatch.setattr(launcher, "running_server_state", lambda port: "unknown")
+    killed = []
+    kill = lambda ch: killed.append(ch)  # noqa: E731
+    ok, why = launcher.stop_running_server(8000, wait=0, request=lambda p, w: False, find=lambda p: 900, info=info, kill=kill)
+    assert ok is False and "다른 프로그램" in why and killed == []  # 메모장(다른 프로그램)이 포트를 쓰면 종료하지 않는다
+    monkeypatch.setattr(launcher.os, "getpid", lambda: 600)
+    ok, why = launcher.stop_running_server(8000, wait=0, request=lambda p, w: False, find=lambda p: 600, info=info, kill=kill)
+    assert ok is False and "자신" in why and killed == []  # 자기 자신
+    ok, why = launcher.stop_running_server(8000, wait=0, request=lambda p, w: False, find=lambda p: 500, info=info, kill=kill)
+    assert ok is False and killed == []  # 자신의 상위(현재 start.bat 창)
+    # 응답이 없는 Paper Lab 서버(상태 확인 불가)라도 명령줄이 uvicorn app.main 이면 종료 대상
+    ok, why = launcher.stop_running_server(8000, wait=0, request=lambda p, w: False, find=lambda p: 400, info=info, kill=kill)
+    assert killed == [[400, 300, 200]]
+
+
+def test_stop_prefers_graceful_request(monkeypatch):
+    called = []
+    ok, why = launcher.stop_running_server(8000, request=lambda p, w: True, find=lambda p: called.append("find"), kill=lambda ch: called.append("kill"))
+    assert ok and called == []  # 정중한 종료가 성공하면 프로세스를 찾거나 종료하지 않는다
+
+
+def test_main_always_replaces_running_server(monkeypatch):
+    seq = {"in_use": [True]}
     monkeypatch.setattr(launcher, "maybe_update", lambda mode: "none")
     monkeypatch.setattr(launcher, "ensure_venv", lambda: None)
     monkeypatch.setattr(launcher, "ensure_deps", lambda force=False: None)
     monkeypatch.setattr(launcher, "ensure_frontend", lambda: None)
     monkeypatch.setattr(launcher.subprocess, "run", lambda *a, **k: types.SimpleNamespace(returncode=0, stderr=""))
     monkeypatch.setattr(launcher, "port_in_use", lambda port: seq["in_use"].pop(0) if seq["in_use"] else False)
-    monkeypatch.setattr(launcher, "running_server_state", lambda port: "stale")
-    asked, stopped = [], []
-    monkeypatch.setattr(launcher, "confirm_dialog", lambda t, m: asked.append(m) or True)
-    monkeypatch.setattr(launcher, "stop_running_server", lambda port, wait=10: stopped.append(port) or True)
+    monkeypatch.setattr(launcher, "confirm_dialog", lambda t, m: pytest.fail("묻지 않고 바로 교체해야 함"))
+    stopped = []
+    monkeypatch.setattr(launcher, "stop_running_server", lambda port, wait=10: stopped.append(port) or (True, "종료함"))
 
     class Started(Exception):
         pass
@@ -283,27 +361,30 @@ def test_main_restarts_stale_running_server_and_reports_when_it_cannot(monkeypat
         raise Started
 
     monkeypatch.setattr(launcher.subprocess, "Popen", fake_popen)
-    with pytest.raises(Started):  # 종료 성공 → 새 서버를 시작하려고 Popen 까지 진행
-        launcher.main(["--no-browser", "--no-update-check"])
-    assert len(asked) == 1 and "이전 버전" in asked[0] and len(stopped) == 1
-
-    # 자동 종료가 불가능하면 안내와 함께 종료 (옛 서버로 조용히 접속시키지 않는다)
-    seq["in_use"] = [True, True]
-    monkeypatch.setattr(launcher, "stop_running_server", lambda port, wait=10: False)
+    for state in ("current", "stale", "unknown"):  # 버전과 무관하게 항상 교체
+        seq["in_use"] = [True]
+        stopped.clear()
+        with pytest.raises(Started):
+            launcher.main(["--no-browser", "--no-update-check"])
+        assert stopped == [8000]
+    # 종료에 실패하면 이유와 함께 알리고 멈춘다 (이전 서버로 조용히 접속시키지 않는다)
+    seq["in_use"] = [True]
+    monkeypatch.setattr(launcher, "stop_running_server", lambda port, wait=10: (False, "포트 8000 는 Paper Lab 이 아닌 다른 프로그램(PID 9)이 사용 중입니다. 종료하지 않았습니다"))
     with pytest.raises(SystemExit):
         launcher.main(["--no-browser", "--no-update-check"])
 
-    # 사용자가 [아니요] → 이전 버전 그대로 브라우저만 열고 종료 (서버를 건드리지 않음)
-    seq["in_use"] = [True, True]
-    stopped.clear()
-    monkeypatch.setattr(launcher, "confirm_dialog", lambda t, m: False)
+
+def test_on_running_open_mode_keeps_old_behaviour(monkeypatch, tmp_path):
+    env = tmp_path / "paperlab.env"
+    env.write_text("PAPERLAB_ON_RUNNING=open\n")
+    monkeypatch.setattr(launcher, "ENV_FILE", env)
+    monkeypatch.setattr(launcher, "maybe_update", lambda mode: "none")
+    monkeypatch.setattr(launcher, "ensure_venv", lambda: None)
+    monkeypatch.setattr(launcher, "ensure_deps", lambda force=False: None)
+    monkeypatch.setattr(launcher, "ensure_frontend", lambda: None)
+    monkeypatch.setattr(launcher.subprocess, "run", lambda *a, **k: types.SimpleNamespace(returncode=0, stderr=""))
+    monkeypatch.setattr(launcher, "port_in_use", lambda port: True)
+    monkeypatch.setattr(launcher, "stop_running_server", lambda port, wait=10: pytest.fail("종료하면 안 됨"))
     opened = []
     monkeypatch.setattr(launcher.webbrowser, "open", lambda u: opened.append(u))
-    assert launcher.main(["--no-update-check"]) == 0 and opened and stopped == []
-
-    # 최신 서버면 묻지 않고 브라우저만 연다
-    seq["in_use"] = [True, True]
-    monkeypatch.setattr(launcher, "running_server_state", lambda port: "current")
-    monkeypatch.setattr(launcher, "confirm_dialog", lambda t, m: pytest.fail("묻지 않아야 함"))
-    opened.clear()
     assert launcher.main(["--no-update-check"]) == 0 and opened
