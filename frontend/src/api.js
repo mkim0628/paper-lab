@@ -52,6 +52,7 @@ export const api = {
   skeleton: (id) => req(`/papers/${id}/review/skeleton`, { method: "POST" }),
   alphaxiv: (id) => req(`/papers/${id}/alphaxiv`),
   alphaxivFetch: (id) => req(`/papers/${id}/alphaxiv/fetch`, { method: "POST" }),
+  alphaxivTranslate: (id, lang) => req(`/papers/${id}/alphaxiv/translate`, { method: "POST", body: { lang } }),
   pdfUrl: (id) => `/api/papers/${id}/pdf`,
 };
 

@@ -129,3 +129,100 @@ def test_api_fetch_caches_and_reports_errors(client, monkeypatch):
     assert r.status_code == 502 and "503" in r.json()["detail"]
     assert client.get("/api/papers/1706.03762/alphaxiv").json()["available"] is True  # 실패해도 이전 저장본 유지
     assert client.get("/api/papers/not-an-id/alphaxiv").status_code == 400
+
+
+# ---------------- 번역: 브라우저 번역 페이지 / LLM 번역 ----------------
+HOSTILE = """## Title <script>alert(1)</script>
+
+A paragraph with <img src=x onerror=alert(2)> and **bold** and *em* and `co<de>` and [link](https://example.org/a?b=1&c=2) and [bad](javascript:alert(3)) and [p.4].
+
+![ok](https://paper-assets.alphaxiv.org/paper-figures/a/b.png)
+
+![evil](https://evil.example.com/x.png)
+
+- item <b>one</b>
+- item two
+
+<iframe src="https://evil.example.com"></iframe>"""
+
+
+def test_markdown_to_html_escapes_everything_and_allows_only_safe_subset():
+    h = alphaxiv.markdown_to_html(HOSTILE)
+    for raw in ("<script", "<iframe", "<img src=x", "<b>one"):  # 원문 속 HTML 태그는 전부 이스케이프되어 글자로만 남는다
+        assert raw not in h, raw
+    assert "&lt;script&gt;" in h and "&lt;img src=x onerror=alert(2)&gt;" in h
+    assert "<strong>bold</strong>" in h and "<em>em</em>" in h and "<code>co&lt;de&gt;</code>" in h
+    assert '<a href="https://example.org/a?b=1&amp;c=2" target="_blank" rel="noopener noreferrer">link</a>' in h
+    assert 'href="javascript' not in h and "<a href=\"javascript" not in h  # javascript: 는 링크가 되지 않는다
+    assert '<span class="cite">p.4</span>' in h
+    assert h.count("<img") == 1 and 'src="https://paper-assets.alphaxiv.org/paper-figures/a/b.png"' in h  # 허용된 CDN 이미지만 <img> 가 된다
+    assert '<img src="https://evil' not in h  # 다른 호스트의 이미지는 자동 로드되지 않는다 (클릭해야 열리는 일반 링크로만 남음)
+    assert "<ul><li>item &lt;b&gt;one&lt;/b&gt;</li><li>item two</li></ul>" in h
+
+
+def test_standalone_page_is_english_for_browser_translation_with_strict_csp(client):
+    from app import main
+
+    storage.create(META)
+    d = {"arxiv_id": "1706.03762", "source_url": "https://www.alphaxiv.org/abs/1706.03762", "fetched_at": "2026-11-28T00:00:00+00:00", **alphaxiv.parse_page(PAGE)}
+    alphaxiv.save("1706.03762", d)
+    r = client.get("/api/papers/1706.03762/alphaxiv/view")
+    assert r.status_code == 200 and r.headers["content-type"].startswith("text/html")
+    assert '<html lang="en">' in r.text and "번역 아이콘" in r.text and "alphaXiv AI Overview" in r.text  # 브라우저가 번역을 제안할 수 있게 lang=en
+    assert "<script" not in r.text and "Why it works" in r.text
+    csp = r.headers["content-security-policy"]
+    assert "default-src 'none'" in csp and "img-src https://paper-assets.alphaxiv.org" in csp and "script" not in csp
+    assert r.headers["referrer-policy"] == "no-referrer" and r.headers["x-content-type-options"] == "nosniff"
+    assert main  # import 사용
+    # 가져온 적이 없는 논문은 404
+    storage.create({**META, "arxiv_id": "1810.04805"})
+    assert client.get("/api/papers/1810.04805/alphaxiv/view").status_code == 404
+
+
+def seed_overview():
+    storage.create(META)
+    d = {"arxiv_id": "1706.03762", "source_url": "https://www.alphaxiv.org/abs/1706.03762", "fetched_at": "2026-11-28T00:00:00+00:00", **alphaxiv.parse_page(PAGE)}
+    alphaxiv.save("1706.03762", d)
+    return d
+
+
+def test_llm_translation_flow_cache_validation_and_errors(client, tmp_path, monkeypatch):
+    from app import llm
+
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path)
+    d = seed_overview()
+    assert client.post("/api/papers/1706.03762/alphaxiv/translate", json={"lang": "xx"}).status_code == 400
+    r = client.post("/api/papers/1706.03762/alphaxiv/translate", json={"lang": "ko"})
+    assert r.status_code == 502 and "프로필" in r.json()["detail"]  # 키 없음 → 안내
+
+    llm.upsert_profile("p", {"model": "m", "api_key": "k"})
+    seen = {}
+
+    def fake(system, user, max_tokens=8000, profile=None):
+        seen.update(system=system, user=user)
+        return "```markdown\n" + d["markdown"].replace("Self attention lets", "셀프 어텐션은") + "\n```"  # 인용/이미지 보존된 번역
+
+    monkeypatch.setattr(llm, "complete", fake)
+    r = client.post("/api/papers/1706.03762/alphaxiv/translate", json={"lang": "ko"}).json()
+    t = r["translations"]["ko"]
+    assert t["markdown"].startswith("셀프 어텐션은") and t["warnings"] == [] and t["model"] == "m"  # 코드펜스 제거
+    assert "Korean" in seen["system"] and "DATA" in seen["system"] and "<doc>" in seen["user"]  # 대상 언어 + 인젝션 방어 + 데이터 태그
+    # 번역본은 브라우저 번역 페이지에서도 해당 언어로 제공
+    v = client.get("/api/papers/1706.03762/alphaxiv/view?lang=ko")
+    assert '<html lang="ko">' in v.text and "셀프 어텐션은" in v.text and "LLM으로 번역한 결과" in v.text
+
+    # 인용/그림이 훼손된 번역은 경고를 남긴다
+    monkeypatch.setattr(llm, "complete", lambda *a, **k: d["markdown"].replace("[p.2]", "").replace("paper-assets.alphaxiv.org", "x.example.com"))
+    w = client.post("/api/papers/1706.03762/alphaxiv/translate", json={"lang": "ja"}).json()["translations"]["ja"]["warnings"]
+    assert any("인용" in x for x in w) and any("그림" in x for x in w)
+
+    # 같은 개요를 다시 가져와도 번역 캐시 유지
+    async def same(aid, client=None):
+        return dict(alphaxiv.load(aid))
+
+    monkeypatch.setattr(alphaxiv, "fetch", same)
+    r = client.post("/api/papers/1706.03762/alphaxiv/fetch").json()
+    assert set(r["translations"]) == {"ko", "ja"}
+    # 개요가 없으면 409
+    storage.create({**META, "arxiv_id": "1810.04805"})
+    assert client.post("/api/papers/1810.04805/alphaxiv/translate", json={"lang": "ko"}).status_code == 409

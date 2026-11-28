@@ -142,11 +142,11 @@ export default function PaperView({ id }) {
     } catch (e) { setErr(e.message); }
     setGen(false);
   };
-  const adoptAlphaxiv = async (d) => {
+  const adoptAlphaxiv = async (d, md = d.markdown, note = "") => {
     if (text.review.trim() && !isEmptyReview(text.review) && !confirm("현재 리뷰를 alphaXiv 개요로 대체합니다 (현재 내용은 이력에 보관됩니다). 계속할까요?")) return;
     await flush();
-    const head = `# ${meta.title} — 리뷰 (alphaXiv 개요에서 시작)\n\n> ⚠️ 아래는 alphaXiv의 AI 개요(${d.source_url}, ${d.fetched_at?.slice(0, 10)} 가져옴)를 그대로 옮긴 **외부 AI 생성 요약**이며 검증되지 않았습니다. 수치와 인용 [p.N]을 원문과 대조해 고쳐 쓰세요.\n\n`;
-    edit("review", head + d.markdown);
+    const head = `# ${meta.title} — 리뷰 (alphaXiv 개요에서 시작)\n\n> ⚠️ 아래는 alphaXiv의 AI 개요(${d.source_url}, ${d.fetched_at?.slice(0, 10)} 가져옴)${note ? `를 ${note}` : "를"} 그대로 옮긴 **외부 AI 생성 요약**이며 검증되지 않았습니다. 수치와 인용 [p.N]을 원문과 대조해 고쳐 쓰세요.\n\n`;
+    edit("review", head + md);
     await patch({ ai_draft: true });
     setMode("read");
   };

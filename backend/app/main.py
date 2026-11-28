@@ -9,7 +9,7 @@ from pathlib import Path
 from contextlib import asynccontextmanager
 
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Query
-from fastapi.responses import FileResponse, Response, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -476,6 +476,42 @@ async def fetch_alphaxiv(arxiv_id: str):
         d = await alphaxiv.fetch(aid)
     except alphaxiv.AlphaxivError as e:
         raise HTTPException(502, str(e))
+    old = alphaxiv.load(aid)
+    if old and old.get("markdown") == d.get("markdown") and old.get("translations"):
+        d["translations"] = old["translations"]  # 같은 개요를 다시 가져온 경우 번역 캐시 유지
+    alphaxiv.save(aid, d)
+    return {**d, "fetched": True}
+
+
+@app.get("/api/papers/{arxiv_id:path}/alphaxiv/view", response_class=HTMLResponse)
+def view_alphaxiv(arxiv_id: str, lang: str = "en"):
+    """개요만 담은 독립 페이지 (브라우저 번역용). 스크립트 없이 정적 HTML 이며 CSP 로 외부 리소스를 제한한다."""
+    d = alphaxiv.load(_require(arxiv_id))
+    if not d or not d.get("available"):
+        raise HTTPException(404, "가져온 alphaXiv 개요가 없습니다")
+    return HTMLResponse(alphaxiv.standalone_page(d, lang if lang in alphaxiv.LANGS else "en"), headers={
+        "Content-Security-Policy": "default-src 'none'; img-src https://paper-assets.alphaxiv.org; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'",
+        "Referrer-Policy": "no-referrer", "X-Content-Type-Options": "nosniff"})
+
+
+class TranslateBody(BaseModel):
+    lang: str
+
+
+@app.post("/api/papers/{arxiv_id:path}/alphaxiv/translate")
+async def translate_alphaxiv(arxiv_id: str, body: TranslateBody):
+    """활성 LLM 프로필로 개요를 번역하고 저장한다 (API 키 필요, 선택 기능)."""
+    aid = _require(arxiv_id)
+    if body.lang not in alphaxiv.LANGS:
+        raise HTTPException(400, f"지원 언어: {', '.join(alphaxiv.LANGS)}")
+    d = alphaxiv.load(aid)
+    if not d or not d.get("available"):
+        raise HTTPException(409, "먼저 alphaXiv 개요를 가져오세요")
+    try:
+        t = await asyncio.to_thread(alphaxiv.translate, d["markdown"], body.lang)
+    except (llm.LLMError, alphaxiv.AlphaxivError) as e:
+        raise HTTPException(502, str(e))
+    d.setdefault("translations", {})[body.lang] = t
     alphaxiv.save(aid, d)
     return {**d, "fetched": True}
 
