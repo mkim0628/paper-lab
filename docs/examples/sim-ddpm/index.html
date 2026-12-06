@@ -1,0 +1,265 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DDPM 시뮬레이션 (프로토타입)</title>
+<style>
+:root{--bg:#fafafa;--fg:#1d1d1f;--mut:#6b7280;--line:#d8dbe0;--card:#fff;--acc:#2a6fdb}
+@media (prefers-color-scheme:dark){:root{--bg:#16181c;--fg:#e8e9ec;--mut:#9aa1ad;--line:#343944;--card:#1e2127;--acc:#6aa3ff}}
+*{box-sizing:border-box}
+body{margin:0;font:14px/1.5 system-ui,-apple-system,"Segoe UI","Noto Sans KR",sans-serif;background:var(--bg);color:var(--fg)}
+header{padding:12px 18px;border-bottom:1px solid var(--line)}
+header h1{margin:0;font-size:16px}
+header .sub{color:var(--mut);font-size:12px}
+.badge{display:inline-block;padding:1px 8px;border-radius:10px;border:1px solid #c77d00;color:#c77d00;font-size:11px;margin-left:6px}
+#app{display:flex;flex-wrap:wrap;gap:16px;padding:16px;align-items:flex-start}
+.card{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:12px}
+canvas{display:block;max-width:100%}
+#main{width:560px;height:560px}
+aside{width:300px;display:flex;flex-direction:column;gap:12px}
+.row{display:flex;align-items:center;gap:8px;margin:6px 0}
+.row label{flex:0 0 118px;color:var(--mut);font-size:12px}
+.row input[type=range]{flex:1;min-width:0}
+.row output{flex:0 0 52px;text-align:right;font-variant-numeric:tabular-nums;font-size:12px}
+button{font:inherit;padding:4px 12px;border:1px solid var(--line);border-radius:6px;background:var(--card);color:var(--fg);cursor:pointer}
+button.on{background:var(--acc);color:#fff;border-color:var(--acc)}
+select{font:inherit;background:var(--card);color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:2px 6px}
+.stat{display:grid;grid-template-columns:auto 1fr;gap:2px 10px;font-size:12px;font-variant-numeric:tabular-nums}
+.stat span:nth-child(odd){color:var(--mut)}
+.note{font-size:11.5px;color:var(--mut)}
+h2{font-size:12px;margin:0 0 6px;color:var(--mut);font-weight:600;letter-spacing:.02em}
+</style>
+</head>
+<body>
+<header>
+  <h1>Denoising Diffusion Probabilistic Models — 원리 시뮬레이션<span class="badge">AI 생성 · 미검증</span></h1>
+  <div class="sub">arXiv 2006.11239 · 데이터: 2D 가우시안 혼합, ε-예측기: 해석적 최적해 (신경망 학습 없음)</div>
+</header>
+<div id="app">
+  <div class="card"><canvas id="main" width="1120" height="1120"></canvas></div>
+  <aside>
+    <div class="card">
+      <h2>모드</h2>
+      <div class="row">
+        <button id="bFwd" class="on">정방향 q(x_t|x_0)</button>
+        <button id="bRev">역방향 샘플링</button>
+      </div>
+      <div class="row" id="revCtl" style="display:none">
+        <button id="bPlay">▶ 재생</button><button id="bReset">↺ 리셋</button>
+        <label style="flex:0 0 auto">속도</label><input type="range" id="speed" min="1" max="40" value="8" style="flex:1">
+      </div>
+      <div class="row"><label>t</label><input type="range" id="t" min="0" max="1000" value="0" step="1"><output id="o_t"></output></div>
+    </div>
+    <div class="card">
+      <h2>파라미터</h2>
+      <div class="row"><label>β_1</label><input type="range" id="betaMin" min="0.00001" max="0.001" step="0.00001" value="0.0001"><output id="o_betaMin"></output></div>
+      <div class="row"><label>β_T</label><input type="range" id="betaMax" min="0.005" max="0.05" step="0.001" value="0.02"><output id="o_betaMax"></output></div>
+      <div class="row"><label>σ_t 선택</label><select id="sigmaMode"><option value="beta">σ²=β_t</option><option value="tilde">σ²=β̃_t</option></select></div>
+      <div class="row"><label>z 주입</label><input type="checkbox" id="noiseOn" checked></div>
+      <div class="row"><label>ε 스케일 γ</label><input type="range" id="epsScale" min="0.5" max="1.5" step="0.05" value="1"><output id="o_epsScale"></output></div>
+      <div class="row"><label>성분 수 K</label><input type="range" id="K" min="2" max="5" step="1" value="3"><output id="o_K"></output></div>
+      <div class="row"><label>성분 σ_0</label><input type="range" id="sigma0" min="0.05" max="0.5" step="0.01" value="0.15"><output id="o_sigma0"></output></div>
+      <div class="row"><label>입자 수</label><input type="range" id="N" min="200" max="4000" step="100" value="1500"><output id="o_N"></output></div>
+    </div>
+    <div class="card">
+      <h2>관측값</h2>
+      <div class="stat" id="stat"></div>
+    </div>
+    <div class="card">
+      <h2>스케줄</h2>
+      <canvas id="sched" width="560" height="220" style="width:100%;aspect-ratio:560/220"></canvas>
+    </div>
+    <div class="note">
+      단순화: 데이터가 2D 혼합이므로 ε*(x,t) = √(1-ᾱ)·(x−√ᾱ·μ̄(x))/v_t 가 정확히 계산됨(응답도 r_k 가중).
+      실제 학습된 네트워크의 오차는 “ε 스케일 γ”(ε_θ=γ·ε*)로 대리한다. 수식 근거 표기는 PDF 대조 전까지 미검증.
+    </div>
+  </aside>
+</div>
+
+<script>
+"use strict";
+/* ============================== 순수 시뮬레이션 코어 ============================== */
+const T = 1000;
+function mulberry32(a){return function(){a|=0;a=a+0x6D2B79F5|0;let t=Math.imul(a^a>>>15,1|a);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296}}
+let rng = mulberry32(12345);
+function randn(){let u=0;while(u===0)u=rng();const v=rng();return Math.sqrt(-2*Math.log(u))*Math.cos(2*Math.PI*v)}
+
+const P = {K:3, R:1.5, sigma0:0.15, betaMin:1e-4, betaMax:0.02, sigmaMode:"beta", noiseOn:true, epsScale:1};
+let beta, alpha, abar;           // 1-indexed (index 0 은 abar=1 규약)
+function buildSchedule(){
+  beta = new Float64Array(T+1); alpha = new Float64Array(T+1); abar = new Float64Array(T+1);
+  abar[0] = 1;
+  for(let t=1;t<=T;t++){
+    beta[t] = P.betaMin + (P.betaMax-P.betaMin)*(t-1)/(T-1);   // 선형 스케줄
+    alpha[t] = 1-beta[t];
+    abar[t] = abar[t-1]*alpha[t];
+  }
+}
+function means(){
+  const m=[]; for(let k=0;k<P.K;k++){const a=2*Math.PI*k/P.K - Math.PI/2; m.push([P.R*Math.cos(a), P.R*Math.sin(a)]);} return m;
+}
+function sampleData(n){
+  const m=means(), X=new Float64Array(2*n), C=new Int8Array(n);
+  for(let i=0;i<n;i++){const k=Math.floor(rng()*P.K); C[i]=k; X[2*i]=m[k][0]+P.sigma0*randn(); X[2*i+1]=m[k][1]+P.sigma0*randn();}
+  return {X,C};
+}
+/* 해석적 최적 ε 예측기. out=[eps_x, eps_y], 반환값=최대 응답 성분 인덱스 */
+function epsStar(x,y,t,out){
+  const ab=abar[t], s=Math.sqrt(ab), v=ab*P.sigma0*P.sigma0 + (1-ab), m=means();
+  let mx=-Infinity; const lg=new Array(P.K);
+  for(let k=0;k<P.K;k++){const dx=x-s*m[k][0], dy=y-s*m[k][1]; lg[k]=-(dx*dx+dy*dy)/(2*v); if(lg[k]>mx)mx=lg[k];}
+  let Z=0,best=0,bw=-1; for(let k=0;k<P.K;k++){lg[k]=Math.exp(lg[k]-mx); Z+=lg[k];}
+  let ex=0,ey=0;
+  for(let k=0;k<P.K;k++){const r=lg[k]/Z; if(r>bw){bw=r;best=k;} ex+=r*(x-s*m[k][0]); ey+=r*(y-s*m[k][1]);}
+  const c=Math.sqrt(1-ab)/v; out[0]=c*ex; out[1]=c*ey; return best;
+}
+/* x_t = √ᾱ x_0 + √(1-ᾱ) ε   (고정된 ε 로 t 스크럽 가능) */
+function forwardAt(X0,E,n,t,Xt){
+  const s=Math.sqrt(abar[t]), q=Math.sqrt(1-abar[t]);
+  for(let i=0;i<2*n;i++) Xt[i]=s*X0[i]+q*E[i];
+}
+function sigmaT(t){
+  if(P.sigmaMode==="beta") return Math.sqrt(beta[t]);
+  const bt=(1-abar[t-1])/(1-abar[t])*beta[t]; return Math.sqrt(bt);
+}
+/* Algorithm 2 의 한 스텝 (t → t-1), 제자리 갱신 */
+const _e=[0,0];
+function reverseStep(X,n,t){
+  const c1=1/Math.sqrt(alpha[t]), c2=beta[t]/Math.sqrt(1-abar[t]), sg=(t>1&&P.noiseOn)?sigmaT(t):0;
+  for(let i=0;i<n;i++){
+    epsStar(X[2*i],X[2*i+1],t,_e);
+    const ex=P.epsScale*_e[0], ey=P.epsScale*_e[1];   // γ≠1: 체계적 과소/과대 추정 (학습 오차의 대리)
+    X[2*i]   = c1*(X[2*i]  -c2*ex) + sg*randn();
+    X[2*i+1] = c1*(X[2*i+1]-c2*ey) + sg*randn();
+  }
+}
+function runReverse(n){
+  const X=new Float64Array(2*n); for(let i=0;i<2*n;i++)X[i]=randn();
+  for(let t=T;t>=1;t--) reverseStep(X,n,t);
+  return X;
+}
+/* 모드 근처 비율, 성분 내부 분산 */
+function modeStats(X,n){
+  const m=means(); let near=0, ss=0, cnt=0;
+  for(let i=0;i<n;i++){
+    let bd=Infinity; for(let k=0;k<P.K;k++){const d=Math.hypot(X[2*i]-m[k][0],X[2*i+1]-m[k][1]); if(d<bd)bd=d;}
+    if(bd<=3*P.sigma0)near++;
+    if(bd<=0.5){ss+=bd*bd;cnt++;}   // 가장 가까운 성분 내부 산포
+  }
+  return {nearFrac:near/n, innerVar:cnt?ss/cnt/2:NaN, innerCount:cnt};
+}
+window.__sim = {T,P,buildSchedule,get abar(){return abar},get beta(){return beta},means,sampleData,epsStar,forwardAt,reverseStep,runReverse,modeStats,sigmaT,
+  setSeed(s){rng=mulberry32(s)}, randn};
+
+/* ============================== UI ============================== */
+const $=id=>document.getElementById(id);
+const COLORS=["#2a6fdb","#e07b00","#1a9e6e","#c0392b","#8e44ad"];
+const cv=$("main"), g=cv.getContext("2d"), sc=$("sched"), gs=sc.getContext("2d");
+const VIEW=3.2;                       // 월드 좌표 [-VIEW, VIEW]
+const px=x=>(x+VIEW)/(2*VIEW)*cv.width, py=y=>(VIEW-y)/(2*VIEW)*cv.height;
+let mode="fwd", N=1500, data, E, Xt, Xr, rt=T, playing=false, ghost;
+
+function resetParticles(){
+  buildSchedule();
+  data=sampleData(N); ghost=sampleData(700);
+  E=new Float64Array(2*N); for(let i=0;i<2*N;i++)E[i]=randn();
+  Xt=new Float64Array(2*N);
+  Xr=new Float64Array(2*N); for(let i=0;i<2*N;i++)Xr[i]=randn(); rt=T;
+  forwardAt(data.X,E,N,+$("t").value,Xt);
+}
+function bind(id,key,fmt,onchange){
+  const el=$(id), o=$("o_"+id);
+  const upd=()=>{o.textContent=fmt(+el.value)};
+  el.addEventListener("input",()=>{ P[key]=+el.value; upd(); onchange&&onchange(); });
+  P[key]=+el.value; upd();
+}
+function bindN(){
+  const el=$("N"),o=$("o_N"); const upd=()=>o.textContent=el.value;
+  el.addEventListener("input",()=>{N=+el.value;upd();resetParticles();draw();}); N=+el.value; upd();
+}
+const fmtF=d=>v=>v.toFixed(d), fmtE=v=>v.toExponential(1);
+bind("betaMin","betaMin",fmtE,()=>{resetParticles();draw()});
+bind("betaMax","betaMax",fmtF(3),()=>{resetParticles();draw()});
+bind("epsScale","epsScale",fmtF(2));
+bind("K","K",fmtF(0),()=>{resetParticles();draw()});
+bind("sigma0","sigma0",fmtF(2),()=>{resetParticles();draw()});
+bindN();
+$("sigmaMode").addEventListener("change",e=>{P.sigmaMode=e.target.value});
+$("noiseOn").addEventListener("change",e=>{P.noiseOn=e.target.checked});
+$("t").addEventListener("input",()=>{ if(mode==="fwd"){forwardAt(data.X,E,N,+$("t").value,Xt);draw();} });
+
+function setMode(m){
+  mode=m; playing=false; $("bPlay").textContent="▶ 재생";
+  $("bFwd").classList.toggle("on",m==="fwd"); $("bRev").classList.toggle("on",m==="rev");
+  $("revCtl").style.display = m==="rev"?"flex":"none";
+  $("t").disabled = (m==="rev");
+  if(m==="rev"){ for(let i=0;i<2*N;i++)Xr[i]=randn(); rt=T; $("t").value=T; }
+  else { $("t").value=0; forwardAt(data.X,E,N,0,Xt); }
+  draw();
+}
+$("bFwd").onclick=()=>setMode("fwd"); $("bRev").onclick=()=>setMode("rev");
+$("bPlay").onclick=()=>{ if(rt<=0){for(let i=0;i<2*N;i++)Xr[i]=randn();rt=T;} playing=!playing; $("bPlay").textContent=playing?"⏸ 일시정지":"▶ 재생"; if(playing)requestAnimationFrame(loop); };
+$("bReset").onclick=()=>{ playing=false; $("bPlay").textContent="▶ 재생"; for(let i=0;i<2*N;i++)Xr[i]=randn(); rt=T; $("t").value=T; draw(); };
+function loop(){
+  if(!playing)return;
+  const k=+$("speed").value;
+  for(let s=0;s<k&&rt>=1;s++){ reverseStep(Xr,N,rt); rt--; }
+  $("t").value=rt; draw();
+  if(rt<1){playing=false;$("bPlay").textContent="▶ 재생";return;}
+  requestAnimationFrame(loop);
+}
+
+function draw(){
+  const t = mode==="fwd" ? +$("t").value : rt;
+  const X = mode==="fwd" ? Xt : Xr, m=means();
+  g.clearRect(0,0,cv.width,cv.height);
+  const css=getComputedStyle(document.body);
+  // 격자/축
+  g.strokeStyle=css.getPropertyValue("--line"); g.lineWidth=1;
+  for(let v=-3;v<=3;v++){g.beginPath();g.moveTo(px(v),0);g.lineTo(px(v),cv.height);g.stroke();g.beginPath();g.moveTo(0,py(v));g.lineTo(cv.width,py(v));g.stroke();}
+  // 원 데이터 잔상
+  g.fillStyle="rgba(120,120,120,.22)";
+  for(let i=0;i<700;i++){g.beginPath();g.arc(px(ghost.X[2*i]),py(ghost.X[2*i+1]),3,0,6.283);g.fill();}
+  // 모드 3σ0 링
+  g.setLineDash([6,6]); g.strokeStyle=css.getPropertyValue("--mut"); g.lineWidth=1.5;
+  for(let k=0;k<P.K;k++){g.beginPath();g.arc(px(m[k][0]),py(m[k][1]),3*P.sigma0/(2*VIEW)*cv.width,0,6.283);g.stroke();}
+  g.setLineDash([]);
+  // 입자
+  const tt=Math.max(1,t), o=[0,0];
+  for(let i=0;i<N;i++){
+    let k = mode==="fwd" ? data.C[i] : epsStar(X[2*i],X[2*i+1],tt,o);
+    g.fillStyle=COLORS[k%5]+"cc";
+    g.beginPath();g.arc(px(X[2*i]),py(X[2*i+1]),4,0,6.283);g.fill();
+  }
+  // 관측값
+  $("o_t").textContent=t;
+  const ab=abar[t]; const st=[];
+  st.push(["t", t+" / "+T]);
+  st.push(["ᾱ_t", ab.toExponential(3)]);
+  st.push(["신호 √ᾱ_t", Math.sqrt(ab).toFixed(4)]);
+  st.push(["잡음 std √(1−ᾱ_t)", Math.sqrt(1-ab).toFixed(4)]);
+  if(t>=1) st.push(["σ_t (역방향)", sigmaT(t).toFixed(4)]);
+  const ms=modeStats(X,N);
+  st.push(["모드 3σ_0 이내 비율", (ms.nearFrac*100).toFixed(1)+"%"]);
+  $("stat").innerHTML=st.map(([a,b])=>`<span>${a}</span><span>${b}</span>`).join("");
+  drawSched(t);
+}
+function drawSched(t){
+  const W=sc.width,H=sc.height,css=getComputedStyle(document.body),pad=34;
+  gs.clearRect(0,0,W,H);
+  const X=i=>pad+(W-pad-10)*i/T, Y=v=>H-pad-(H-pad-12)*v;
+  gs.strokeStyle=css.getPropertyValue("--line");gs.lineWidth=1;gs.strokeRect(pad,12,W-pad-10,H-pad-12);
+  gs.fillStyle=css.getPropertyValue("--mut");gs.font="18px system-ui";
+  gs.fillText("0",pad-12,H-pad+18);gs.fillText("1",pad-12,22);gs.fillText("t=0",pad,H-8);gs.fillText("T",W-24,H-8);
+  const curve=(f,col)=>{gs.beginPath();for(let i=0;i<=T;i+=5){const x=X(i),y=Y(f(i));i?gs.lineTo(x,y):gs.moveTo(x,y);}gs.strokeStyle=col;gs.lineWidth=3;gs.stroke();};
+  curve(i=>Math.sqrt(abar[i]),COLORS[0]); curve(i=>Math.sqrt(1-abar[i]),COLORS[1]);
+  gs.fillStyle=COLORS[0];gs.fillText("√ᾱ_t (신호)",W*0.55,H-pad-50);
+  gs.fillStyle=COLORS[1];gs.fillText("√(1−ᾱ_t) (잡음)",W*0.55,40);
+  gs.strokeStyle=css.getPropertyValue("--fg");gs.lineWidth=2;gs.beginPath();gs.moveTo(X(t),12);gs.lineTo(X(t),H-pad);gs.stroke();
+}
+resetParticles(); draw();
+window.__ui={draw, setMode, get mode(){return mode}};
+</script>
+</body>
+</html>

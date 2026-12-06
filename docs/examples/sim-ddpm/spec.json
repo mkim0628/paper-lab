@@ -1,0 +1,53 @@
+{
+  "schema_version": "0.1-prototype",
+  "paper": {
+    "arxiv_id": "2006.11239",
+    "title": "Denoising Diffusion Probabilistic Models",
+    "authors": "Ho, Jain, Abbeel"
+  },
+  "status": {
+    "verified_by_human": false,
+    "note": "프로토타입. 수식·상수는 논문 본문(Sec.2, Sec.4, Algorithm 2)을 기억에 의존해 옮긴 것으로, PDF 대조 전까지 [§] 근거는 미검증."
+  },
+  "mechanism": {
+    "name": "정방향 노이즈 주입(폐형 식) + 역방향 ancestral sampling",
+    "why_simulable": "데이터를 2D 가우시안 혼합으로 두면 q(x_t)도 가우시안 혼합이라 최적 ε-예측기(= -√(1-ᾱ_t)·∇log q(x_t))가 해석해로 존재한다. 신경망 학습 없이 알고리즘 자체의 거동만 분리해서 볼 수 있다."
+  },
+  "equations": [
+    {"id": "fwd_step",   "latex": "q(x_t|x_{t-1}) = N(\\sqrt{1-\\beta_t}\\,x_{t-1},\\ \\beta_t I)", "ref": "§2"},
+    {"id": "fwd_closed", "latex": "x_t = \\sqrt{\\bar\\alpha_t}\\,x_0 + \\sqrt{1-\\bar\\alpha_t}\\,\\epsilon,\\quad \\bar\\alpha_t=\\prod_{s\\le t}(1-\\beta_s)", "ref": "§2 Eq.4"},
+    {"id": "rev_step",   "latex": "x_{t-1} = \\frac{1}{\\sqrt{\\alpha_t}}\\Big(x_t - \\frac{\\beta_t}{\\sqrt{1-\\bar\\alpha_t}}\\epsilon_\\theta(x_t,t)\\Big) + \\sigma_t z", "ref": "Algorithm 2"},
+    {"id": "sigma",      "latex": "\\sigma_t^2=\\beta_t \\ \\text{or}\\ \\tilde\\beta_t=\\frac{1-\\bar\\alpha_{t-1}}{1-\\bar\\alpha_t}\\beta_t", "ref": "§3.2"},
+    {"id": "eps_star",   "latex": "\\epsilon^*(x,t)=\\frac{\\sqrt{1-\\bar\\alpha_t}}{v_t}\\sum_k r_k(x)\\,(x-\\sqrt{\\bar\\alpha_t}\\mu_k),\\ v_t=\\bar\\alpha_t\\sigma_0^2+1-\\bar\\alpha_t", "ref": "본 시뮬레이션의 해석해 (논문 외)"}
+  ],
+  "params": [
+    {"id": "t",        "label": "t (정방향 시점)", "range": [0, 1000], "default": 0,    "step": 1},
+    {"id": "betaMax",  "label": "β_T",             "range": [0.005, 0.05], "default": 0.02,  "step": 0.001, "paper_default": 0.02},
+    {"id": "betaMin",  "label": "β_1",             "range": [1e-5, 1e-3],  "default": 1e-4,  "step": 1e-5,  "paper_default": 1e-4},
+    {"id": "sigmaMode","label": "σ_t 선택",        "options": ["beta", "tilde"], "default": "beta"},
+    {"id": "noiseOn",  "label": "역방향 z 주입",   "default": true},
+    {"id": "epsScale", "label": "ε 스케일 γ (ε_θ=γ·ε*)", "range": [0.5, 1.5], "default": 1, "step": 0.05},
+    {"id": "K",        "label": "혼합 성분 수",    "range": [2, 5], "default": 3, "step": 1},
+    {"id": "sigma0",   "label": "성분 σ_0",        "range": [0.05, 0.5], "default": 0.15, "step": 0.01},
+    {"id": "N",        "label": "입자 수",         "range": [200, 4000], "default": 1500, "step": 100}
+  ],
+  "observables": [
+    "2D 산점도(입자, 원 데이터 잔상)",
+    "ᾱ_t 곡선 + 현재 t 마커",
+    "신호 계수 √ᾱ_t, 잡음 std √(1-ᾱ_t)",
+    "역방향 종료 시 모드 근처(3σ_0 이내) 입자 비율"
+  ],
+  "invariants": [
+    {"id": "abar_T_small",   "desc": "기본 스케줄에서 ᾱ_T < 1e-4 (x_T ≈ N(0,I))",                   "ref": "§2/§4"},
+    {"id": "fwd_variance",   "desc": "정방향 x_t의 좌표 분산 ≈ ᾱ_t·Var(x_0)+(1-ᾱ_t) (통계 허용오차 내)", "ref": "Eq.4"},
+    {"id": "eps_mse_lt_prior","desc": "ε* 의 MSE < 2 (ε 자체 분산, 자명한 예측기보다 낫다)"},
+    {"id": "rev_recovers",   "desc": "ε*, z 주입 시 역방향 결과의 ≥95%가 모드 3σ_0 이내"},
+    {"id": "no_noise_collapse","desc": "z 미주입(결정론적 평균 경로)이면 성분 내부 분산이 z 주입 때보다 유의하게 작다 → 다양성 소실"},
+    {"id": "epsScale_degrades","desc": "γ=0.7(과소 디노이징)이면 모드 근처 비율이 γ=1 대비 5%p 이상 감소"}
+  ],
+  "simplifications": [
+    "데이터는 2D 가우시안 혼합 (논문은 이미지)",
+    "ε_θ 는 학습 신경망이 아닌 해석적 최적해 → 학습 오차는 'ε 스케일 γ' 슬라이더로 대리 (독립 백색오차는 β_t/√(1-ᾱ_t) 가중 때문에 거의 영향이 없어 부적절함을 실험으로 확인)",
+    "T=1000, 선형 β 스케줄 (논문 기본값) 외 스케줄 미지원"
+  ]
+}
